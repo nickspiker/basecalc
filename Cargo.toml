@@ -4,7 +4,7 @@ version = "0.0.0"
 edition = "2021"
 description = "Arbitrary-precision multi-base scientific calculator"
 authors = ["Nick Spiker <fractaldecoder@proton.me>"]
-license = "GPL-3.0"
+license = "GPL-3.0-or-later"
 keywords = ["calculator", "arbitrary-precision", "math", "hexadecimal", "dozenal"]
 categories = ["mathematics", "command-line-utilities"]
 readme = "README.md"
@@ -23,18 +23,16 @@ required-features = ["cli"]
 
 [features]
 default = ["cli"]
-cli = ["dep:blake3", "dep:chrono", "dep:colored", "dep:dirs", "dep:rand", "dep:rustyline", "dep:termion", "dep:vsf"]
+cli = ["dep:colored", "dep:dirs", "dep:rustyline", "dep:termion", "dep:vsf"]
 
 [dependencies]
 # The engine: GMP, MPFR and MPC thru rug.
 az = "1.2.1"
 rug = { version = "1.28.0", features = ["complex","integer"] }
 # The terminal front.
-blake3 = { version = "1.5.0", optional = true }
-chrono = { version = "0.4.31", optional = true }
 colored = { version = "2.1.0", optional = true }
 dirs = { version = "5.0.1", optional = true }
-rand = { version = "0.8.5", optional = true }
 rustyline = { version = "12.0.0", optional = true }
 termion = { version = "4.0.2", optional = true }
-vsf = { version = "0.1.2", optional = true }
+# The state file: VsfBuilder, the schema and the `x` text codec (text-encode), nothing else of vsf.
+vsf = { version = "0.11", default-features = false, features = ["text-encode"], optional = true }

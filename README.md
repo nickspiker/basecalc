@@ -40,6 +40,23 @@ Key features of VSF include:
 
 In basecalc, VSF is used to store the calculator's state and history. Take a look and put VSF to use in your projects!
 
+### The state file
+
+The terminal keeps its settings and the lines you entered in one file, `state.vsf`, in your config directory (`~/.config/basecalc/` on Linux), and rewrites it after every line. It is a complete VSF document (vsf 0.11), made and read with the vsf crate's own builders and schema:
+
+- The header: the time the file was written (Eagle Time), a BLAKE3 provenance hash and a BLAKE3 rolling hash, so a damaged file is refused rather than half read.
+- One section, `basecalc`:
+  - `base`: unsigned, 2 to 36
+  - `digits`: unsigned, at least 1
+  - `radians`: a flag (`u0`): radians when set, degrees when not
+  - `debug`: a flag (`u0`)
+  - `history`: text (`x`), one value per line entered, oldest first
+
+Results are not kept: `&` starts fresh each run. You can look at the file with vsf's `vsfinfo`.
+
+There is no reader for the state file older versions of basecalc wrote (vsf 0.1). A `state.vsf` that does not verify and parse as the document above is ignored: basecalc starts with its defaults and replaces the file at the next line entered, so the old history is not carried over.
+
+
 For more information about VSF, visit [https://sunsarrow.com/vsf](https://sunsarrow.com/vsf) and [https://github.com/nickspiker/vsf](https://github.com/nickspiker/vsf)
 
 ## 🧮 How to Use
