@@ -64,6 +64,7 @@ Spaces, tabs, and underscores are ignored, so feel free to make your numbers as 
 - `:base <digit>`: Switch bases faster than a Time Lord switches regenerations. Works for & too.
 - `:digits <value>`: Adjust precision because sometimes you need more than 42 digits.
 - `:radians` / `:degrees`: Toggle between radians and degrees, useful for both interstellar navigation and pizza slicing.
+- `:dms`: Write the previous result in dozenal digit names.
 - `:help`: Summon the Guide (that's me!) for assistance.
 - `:debug`: Peek behind the curtain of the mathematical matrix.
 - `:test`: Ensure your calculator isn't suffering from a Babelfish infestation.
@@ -74,6 +75,8 @@ Spaces, tabs, and underscores are ignored, so feel free to make your numbers as 
 - `+`, `-`, `*`, `/`: The fantastic four of arithmetic.
 - `^`: Exponentiation, for when your numbers need to reach for the stars.
 - `%`: Modulus, because even the universe has leftovers.
+- `$`: Logarithm to any base: `number $ base`.
+- `=`: Assignment: `@x = 5` names a value, `@x` recalls it.
 
 ### Unary Operators
 - `#abs`: Absolute value, for numbers with identity crises.
@@ -82,14 +85,21 @@ Spaces, tabs, and underscores are ignored, so feel free to make your numbers as 
 - `#sin`, `#cos`, `#tan`: Trigonometric functions, essential for surfing thru spacetime.
 - `#asin`, `#acos`, `#atan`: Inverse trig, for when you need to undo your sinful calculations.
 - `#ceil`, `#floor`, `#round`: For when you need to flatten the curve of your results.
+- `#int`, `#frac`: Integer and fractional parts.
 - `#re`, `#im`: Extract real and imaginary parts, like separating Siamese twins.
+- `#angle`: The angle of a complex number.
+- `#sign`: Sign.
+- `#erf`: Error function.
 
 ### Constants
 - `@pi`: π, the circle's best friend.
+- `@phi`: The golden ratio.
 - `@e`: e, the natural choice for exponential explorers.
 - `@gamma`: The Euler-Mascheroni constant, for those who like their math extra crispy.
+- `@catalan`: Catalan's constant.
 - `@rand`: Random number generator, for when you need to simulate uncertainty.
 - `@grand`: Gaussian random number, because sometimes your randomness needs a bell curve.
+- `&`: The previous result.
 
 ## 🌟 Examples
 
@@ -119,8 +129,6 @@ Base set to Decimal (A).
   10
 ```
 
-Thank you for providing the content to rework. I'll revise the "Building and Running" section to make it more accessible for those who aren't familiar with Rust. Here's the updated version:
-
 #### 🚀 Building and Running
 
 1. **Install Rust**: 
@@ -131,7 +139,7 @@ Thank you for providing the content to rework. I'll revise the "Building and Run
    ```
    git clone https://github.com/nickspiker/basecalc.git
    ```
-   This downloads the basecalc source code to your machin.
+   This downloads the basecalc source code to your machine.
 
 3. **Navigate to the basecalc directory**:
    Change to the newly created basecalc directory:
@@ -151,6 +159,28 @@ Thank you for providing the content to rework. I'll revise the "Building and Run
 
 **For non-Rust users**:
 If you're not comfortable with building from source, keep an eye on the project's GitHub page. In the future, pre-compiled binaries will be available for different operating systems, making it easier to run basecalc without needing to install Rust or compile yourself.
+
+## 📦 The Engine as a Library
+
+The calculator's engine is the `basecalc` library: the tokenizer, the evaluator, the commands and the formatter, with no terminal and no files. The terminal front is the `basecalc` binary, behind the `cli` feature, which is on by default. A front of another kind takes the engine alone:
+
+```toml
+basecalc = { version = "0.0.0", default-features = false }
+```
+
+```rust
+use basecalc::{evaluate, spans_text, BasecalcState};
+
+let mut state = BasecalcState::new();
+state.base = 12;
+state.set_precision();
+match evaluate("2^(3^2)", &mut state) {
+    Ok((_value, spans)) => println!("{}", spans_text(&spans)), // 368.
+    Err(why) => println!("{why}"),
+}
+```
+
+`evaluate` runs one expression and keeps its value as the previous result (`&`). The text comes back as `Span`s, each tagged with its `Role` (an integer part, a fraction, the exponent, a bracket), so each front colours them its own way. `line` runs one line as the terminal does, commands included. The engine needs GMP, MPFR and MPC, which the `rug` crate builds.
 
 ## 🌌 Contributing
 
