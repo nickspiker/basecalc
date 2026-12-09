@@ -182,7 +182,7 @@ If you're not comfortable with building from source, keep an eye on the project'
 The calculator's engine is the `basecalc` library: the tokenizer, the evaluator, the commands and the formatter, with no terminal and no files. The terminal front is the `basecalc` binary, behind the `cli` feature, which is on by default. A front of another kind takes the engine alone:
 
 ```toml
-basecalc = { version = "0.0.0", default-features = false }
+basecalc = { version = "0.0.1", default-features = false }
 ```
 
 ```rust

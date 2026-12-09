@@ -1,6 +1,6 @@
 [package]
 name = "basecalc"
-version = "0.0.0"
+version = "0.0.1"
 edition = "2021"
 description = "Arbitrary-precision multi-base scientific calculator"
 authors = ["Nick Spiker <fractaldecoder@proton.me>"]
