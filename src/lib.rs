@@ -12,13 +12,24 @@
 // You should have received a copy of the GNU General Public License along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 
-//! basecalc's engine: the tokenizer, the evaluator over rug's Complex (GMP, MPFR and MPC), the commands that change the state, and the formatter that writes a result in any base 2 to 36.
+//! basecalc's engine: the tokenizer, the evaluator over Spirix's Circle (two's complement floating point, a 512-bit fraction: no NaN, and a result that is not a number says what it is), the commands that change the state, and the formatter that writes a result in any base 2 to 36.
 //! No terminal, no files: the terminal front is the `basecalc` binary (src/main.rs), and a front of any other kind (a ferros kist's keypad) drives the same functions.
 //! Text comes back as [`Span`]s, each tagged with its [`Role`] (an integer part, a fraction, the exponent, a bracket), so each front colours them its own way.
 
-use az::Cast;
-use rug::ops::*;
-use rug::*;
+/// The engine's numbers (owner, 2026-12-15: "NaN, not keen on those. Seems to follow IEEE symmantics. Can we get that converted over to Spirix?"): Spirix's rung F9, a 512-bit fraction in two's complement (about 154 decimal digits) with a 64-bit exponent. One alias each, so another rung is a change of these two lines.
+pub type Float = spirix::ScalarF9E6;
+pub type Complex = spirix::CircleF9E6;
+/// The fraction's bits.
+pub const FRACTION_BITS: u32 = 512;
+
+/// A whole number as a Float.
+fn whole(n: i64) -> Float {
+    Float::from(n)
+}
+/// A real number as a Complex.
+fn real(x: Float) -> Complex {
+    Complex::from((x, Float::ZERO))
+}
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// What a piece of formatted text is, so a front can colour it.
@@ -40,7 +51,8 @@ pub enum Role {
     Brackets,
     Comma,
     Colon,
-    Nan,
+    /// A result that is no number, as Spirix writes it: infinity, a value past the largest or under the smallest, or an undefined one with its cause.
+    State,
     Message,
 }
 
@@ -84,7 +96,8 @@ pub struct BasecalcState {
     pub history_index: usize,
     pub history: Vec<String>,
     pub debug: bool,
-    pub rand_state: rand::RandState<'static>,
+    /// The random draws' generator (`Draws`): the same from every fresh engine, so lines run again in order draw what they drew.
+    pub rand_state: Draws,
     pub prev_result: Complex,
     pub colours: RGBValues,
     pub variables: Vec<Variable>,
@@ -105,8 +118,8 @@ impl BasecalcState {
             history_index: 0,
             history: Vec::new(),
             debug: false,
-            rand_state: rand::RandState::new(),
-            prev_result: Complex::with_val(1, 0),
+            rand_state: Draws::new(),
+            prev_result: Complex::ZERO,
             colours: RGBValues {
                 lone_integer: (0x94, 0xc9, 0x9b),
                 lone_fraction: (0x6a, 0xce, 0xb0),
@@ -123,18 +136,27 @@ impl BasecalcState {
                 brackets: (0x8B, 0xC3, 0x4A),
                 comma: (0xBD, 0xBD, 0xBD),
                 colon: (0x78, 0x90, 0x9C),
-                nan: (0xc0, 0x0D, 0xfB),
+                state: (0xc0, 0x0D, 0xfB),
                 message: (0x9E, 0x35, 0xe1),
             },
             variables: Vec::new(),
         };
         state.set_precision();
-        state.prev_result = Complex::with_val(state.precision, 0);
         state
     }
+    /// The bits `digits` digits of the base ask for, with the padding. The fraction holds `FRACTION_BITS` whatever this says: digits past them do not exist and are not written (`digits_held`).
     pub fn set_precision(&mut self) {
         self.precision =
             (self.digits as f64 * (self.base as f64).log2()).ceil() as u32 + self.padding;
+    }
+    /// The most digits the fraction holds in this base, the padding kept back.
+    pub fn digits_most(&self) -> usize {
+        ((FRACTION_BITS - self.padding) as f64 / (self.base as f64).log2()) as usize
+    }
+    /// The digits written: those asked for, as far as the fraction holds them.
+    pub fn digits_held(&self) -> usize {
+        // WHY the min: a digit past the fraction's bits is not part of the value (the arithmetic floored there), so writing it would show digits nothing computed.
+        self.digits.min(self.digits_most())
     }
 }
 pub static OPERATORS: [(&str, char, u8, &str); 30] = [
@@ -206,7 +228,7 @@ pub struct RGBValues {
     pub brackets: (u8, u8, u8),
     pub comma: (u8, u8, u8),
     pub colon: (u8, u8, u8),
-    pub nan: (u8, u8, u8),
+    pub state: (u8, u8, u8),
     pub message: (u8, u8, u8),
 }
 pub static DEBUG: AtomicBool = AtomicBool::new(false);
@@ -284,26 +306,6 @@ impl Token {
             sign: (false, false),
             var_index: None,
         }
-    }
-}
-pub trait Modulus {
-    fn modulus(&self, modulor: Complex) -> Complex;
-}
-impl Modulus for Complex {
-    fn modulus(&self, modulor: Complex) -> Complex {
-        let real = if modulor.real().is_zero() {
-            Float::with_val(self.real().prec(), 0) // Avoid division by zero
-        } else {
-            self.real().clone()
-                - (modulor.real().clone() * (self.real().clone() / modulor.real().clone()).floor())
-        };
-        let imaginary = if modulor.imag().is_zero() {
-            Float::with_val(self.imag().prec(), 0) // Avoid division by zero
-        } else {
-            self.imag().clone()
-                - (modulor.imag().clone() * (self.imag().clone() / modulor.imag().clone()).floor())
-        };
-        Complex::with_val(self.prec(), (real, imaginary))
     }
 }
 /// Tokenizes the input string into a vector of Tokens
@@ -674,7 +676,7 @@ pub fn apply_operator(
 ) -> Result<(), String> {
     debug_println(&format!("Applying operator: {}", op));
     match op {
-        '+' | '-' | '*' | '/' | '^' | '%' | '$' => apply_binary_operator(output_queue, op)?,
+        '+' | '-' | '*' | '/' | '^' | '%' | '$' => apply_binary_operator(output_queue, op, state.padding)?,
         'n' | 'a' | 'O' | 'o' | 'S' | 'T' | 'c' | 'f' | 'F' | 'i' | 'I' | 'l' | 'L' | 'e' | 'r'
         | 'g' | 's' | 'q' | 't' | 'A' | 'x' => {
             if let Some(value) = output_queue.pop() {
@@ -711,13 +713,13 @@ pub fn apply_unary_operator(
     ));
     let result = match op {
         'n' => -value,
-        'a' => value.abs(),
+        'a' => real(value.magnitude()),
         'S' => {
             let rad_result = value.asin();
             if state.radians {
                 rad_result
             } else {
-                rad_result * 180.0 / Float::with_val(state.precision, rug::float::Constant::Pi)
+                rad_result * whole(180) / Float::PI
             }
         }
         'O' => {
@@ -725,7 +727,7 @@ pub fn apply_unary_operator(
             if state.radians {
                 rad_result
             } else {
-                rad_result * 180.0 / Float::with_val(state.precision, rug::float::Constant::Pi)
+                rad_result * whole(180) / Float::PI
             }
         }
         'T' => {
@@ -733,17 +735,17 @@ pub fn apply_unary_operator(
             if state.radians {
                 rad_result
             } else {
-                rad_result * 180.0 / Float::with_val(state.precision, rug::float::Constant::Pi)
+                rad_result * whole(180) / Float::PI
             }
         }
         'c' => gaussian_ceil(&value),
         'f' => gaussian_floor(&value),
         'F' => fractional_part(&value),
-        'i' => Complex::with_val(state.precision, (value.imag(), 0)),
+        'i' => real(value.i()),
         'I' => integer_part(&value),
         'l' => value.ln(),
-        'L' => value.ln() / Float::with_val(state.precision, state.base).ln(),
-        'e' => Complex::with_val(state.precision, (value.real(), 0)),
+        'L' => value.ln() / whole(state.base as i64).ln(),
+        'e' => real(value.r()),
         'r' => gaussian_round(&value),
         'g' => sign(&value),
         'q' => value.sqrt(),
@@ -751,85 +753,33 @@ pub fn apply_unary_operator(
             if state.radians {
                 value.sin()
             } else {
-                let pi = Float::with_val(state.precision, rug::float::Constant::Pi);
-                (value * pi / Float::with_val(state.precision, 180.0)).sin()
+                (value * Float::PI / whole(180)).sin()
             }
         }
         'o' => {
             if state.radians {
                 value.cos()
             } else {
-                let pi = Float::with_val(state.precision, rug::float::Constant::Pi);
-                (value * pi / Float::with_val(state.precision, 180.0)).cos()
+                (value * Float::PI / whole(180)).cos()
             }
         }
         't' => {
             if state.radians {
                 value.tan()
             } else {
-                let pi = Float::with_val(state.precision, rug::float::Constant::Pi);
-                (value * pi / Float::with_val(state.precision, 180.0)).tan()
+                (value * Float::PI / whole(180)).tan()
             }
         }
         'A' => {
-            let rad_result =
-                Complex::with_val(state.precision, value.imag().clone().atan2(value.real()));
+            let rad_result = real(value.i().atan2(value.r()));
             if state.radians {
                 rad_result
             } else {
-                rad_result * 180.0 / Float::with_val(state.precision, rug::float::Constant::Pi)
+                rad_result * whole(180) / Float::PI
             }
         }
 
-        'x' => {
-            // Gaussian error function (erf) approximation
-            if !value.imag().is_zero() {
-                println!("Warning: complex gaussian error function is likely incorrect!");
-            }
-            let z = value;
-            let one = Complex::with_val(state.precision, 1);
-            let two = Complex::with_val(state.precision, 2);
-            let pi = Float::with_val(state.precision, std::f64::consts::PI);
-
-            // Series expansion for small |z|
-            let erf_series = |z: &Complex| -> Complex {
-                let mut sum = z.clone();
-                let mut term = z.clone();
-                let mut n = Float::with_val(state.precision, 0);
-                let threshold =
-                    Float::with_val(state.precision, 2).pow(-(state.precision as isize));
-
-                while term.clone().abs().real() > &threshold {
-                    n += 1;
-                    term = -term.clone() * z * z
-                        / Complex::with_val(state.precision, n.clone() * 2 + 1);
-                    sum += &term;
-                }
-
-                sum * two.clone() / Complex::with_val(state.precision, pi.clone().sqrt())
-            };
-
-            // Approximation for larger |z|
-            let erf_approx = |z: &Complex| -> Complex {
-                let t = Complex::with_val(state.precision, 1)
-                    / (Complex::with_val(state.precision, 1)
-                        + Complex::with_val(state.precision, 0.3275911) * z.clone().abs());
-                let poly = Complex::with_val(state.precision, 0.254829592) * t.clone()
-                    - Complex::with_val(state.precision, 0.284496736) * t.clone().pow(2)
-                    + Complex::with_val(state.precision, 1.421413741) * t.clone().pow(3)
-                    - Complex::with_val(state.precision, 1.453152027) * t.clone().pow(4)
-                    + Complex::with_val(state.precision, 1.061405429) * t.pow(5);
-                one.clone() - poly * (-z.clone() * z).exp()
-            };
-
-            if z.clone().abs().real() < &Float::with_val(state.precision, 0.5) {
-                erf_series(&z)
-            } else if z.real().clone() >= Float::with_val(state.precision, 0) {
-                erf_approx(&z)
-            } else {
-                -erf_approx(&(-z.clone()))
-            }
-        }
+        'x' => erf(value)?,
 
         _ => return Err(format!("Unknown unary operator: {}", op)),
     };
@@ -849,17 +799,32 @@ pub fn apply_unary_operator(
 /// # Returns
 /// * `Ok(())` - If the operation was successful
 /// * `Err(String)` - An error message if the operation fails
-pub fn apply_binary_operator(output_queue: &mut Vec<Complex>, op: char) -> Result<(), String> {
+/// A sum or a difference whose part has cancelled down to the padding: that part is 0.
+/// Spirix floors every result, so 1/3 + 1/3 + 1/3 is one unit of the last bit under 1, and less 1 it is that unit, not 0. The engine keeps `padding` bits (32) past the digits it writes for exactly this; a part of the result under its operands' larger part by all the bits but those holds no digit of the answer, only the flooring of the steps before.
+fn settled(result: Complex, a: Complex, b: Complex, padding: u32) -> Complex {
+    let kept = (FRACTION_BITS - padding) as i64;
+    let part = |r: Float, x: Float, y: Float| -> Float {
+        let (x, y) = (x.magnitude(), y.magnitude());
+        let larger = if x > y { x } else { y };
+        if r.is_normal() && r.magnitude() < larger >> kept { Float::ZERO } else { r }
+    };
+    if !result.is_normal() {
+        return result;
+    }
+    Complex::from((part(result.r(), a.r(), b.r()), part(result.i(), a.i(), b.i())))
+}
+pub fn apply_binary_operator(output_queue: &mut Vec<Complex>, op: char, padding: u32) -> Result<(), String> {
     debug_println(&format!("Applying binary operator: {}", op));
 
     if let (Some(b), Some(a)) = (output_queue.pop(), output_queue.pop()) {
         let result = match op {
-            '%' => a.modulus(b),
-            '^' => a.pow(&b),
+            // Each part by its own period, the sign the period's (Spirix's `modulo`); a period of 0 gives 0.
+            '%' => a.modulo(b),
+            '^' => a.pow(b),
             '$' => a.ln() / b.ln(),
             '*' => a * b,
-            '+' => a + b,
-            '-' => a - b,
+            '+' => settled(a + b, a, b, padding),
+            '-' => settled(a - b, a, b, padding),
             '/' => a / b,
             _ => return Err(format!("Unknown binary operator: {}", op)),
         };
@@ -877,32 +842,56 @@ pub fn apply_binary_operator(output_queue: &mut Vec<Complex>, op: char) -> Resul
     }
     Ok(())
 }
+/// The error function, by the series erf z = 2/√π · e^(−z²) · Σ 2ⁿ z^(2n+1) / (1·3·5···(2n+1)), whose terms for a real z are all of one sign, so nothing cancels: it runs as far as |z| = 2^5, about 2|z|² terms, and past that a real z's erf is ±1 less what the fraction cannot hold (from |z| = 19 on, 1 − erf is under 2^−512).
+/// For a z off the real line the terms grow to about e^(|z|²) before they cancel, which costs 1.44 |z|² of the fraction's bits: it runs as far as |z| = 2^3 (at most 92 bits lost, 420 kept), and past that it is not built.
+/// Until 2026-12-15 this was a series with a wrong term and, past 1/2, a seven-digit approximation.
+pub fn erf(z: Complex) -> Result<Complex, String> {
+    if !z.is_normal() {
+        // 0 gives 0; a state goes thru the arithmetic and comes out as itself.
+        return Ok(z * Float::TWO_OVER_SQRT_PI);
+    }
+    if z.i().is_zero() && z.magnitude() > whole(1 << 5) {
+        // Floored: just under 1, and -1 itself.
+        return Ok(real(if z.r().is_negative() { Float::NEG_ONE } else { Float::EFFECTIVELY_POS_ONE }));
+    }
+    if !z.i().is_zero() && z.magnitude() > whole(1 << 3) {
+        return Err("The error function of a complex number this large is not built!".to_string());
+    }
+    let zz = z * z;
+    let (mut term, mut sum) = (z, z);
+    let mut n = 0i64;
+    // Ends: past n = 2|z|² each term is under half the one before, and |z| is at most 2^5, so the terms fall under the sum's last bit within about 2^11 + 512 steps.
+    loop {
+        n += 1;
+        term = term * zz * Float::TWO / whole(2 * n + 1);
+        sum = sum + term;
+        // The term is under the sum's last bit. Not `sum + term == sum`: a result floors, so a negative term of any size takes the sum down a bit and that test never holds.
+        if term.magnitude() < sum.magnitude() >> FRACTION_BITS as i64 {
+            break;
+        }
+    }
+    Ok(sum * (-zz).exp() * Float::TWO_OVER_SQRT_PI)
+}
 pub fn gaussian_ceil(z: &Complex) -> Complex {
-    Complex::with_val(z.prec(), (z.real().clone().ceil(), z.imag().clone().ceil()))
+    Complex::from((z.r().ceil(), z.i().ceil()))
 }
 pub fn gaussian_floor(z: &Complex) -> Complex {
-    Complex::with_val(
-        z.prec(),
-        (z.real().clone().floor(), z.imag().clone().floor()),
-    )
+    Complex::from((z.r().floor(), z.i().floor()))
 }
 pub fn fractional_part(z: &Complex) -> Complex {
-    z - gaussian_floor(z)
+    *z - gaussian_floor(z)
 }
 pub fn integer_part(z: &Complex) -> Complex {
     gaussian_floor(z)
 }
 pub fn gaussian_round(z: &Complex) -> Complex {
-    Complex::with_val(
-        z.prec(),
-        (z.real().clone().round(), z.imag().clone().round()),
-    )
+    Complex::from((z.r().round(), z.i().round()))
 }
 pub fn sign(z: &Complex) -> Complex {
     if z.is_zero() {
-        z.clone()
+        *z
     } else {
-        z / z.clone().abs()
+        z.sign()
     }
 }
 /// Parses a constant from the input
@@ -999,7 +988,7 @@ pub fn parse_constant(
             // This is an assignment - create new variable
             state.variables.push(Variable {
                 name: var_name,  // Already lowercase from parsing
-                value: Complex::with_val(state.precision, 0),
+                value: Complex::ZERO,
             });
             return Ok((
                 Token {
@@ -1373,7 +1362,7 @@ pub fn parse_command(input: &[u8], mut index: usize, state: &mut BasecalcState) 
                         );
                     }
 
-                    value = token2num(&token, state).real().clone().round().to_f64() as usize;
+                    value = token2num(&token, state).r().round().to_usize();
                     if value == 0 {
                         return CommandResult::Error(
                             "Precision must be a positive real integer!".to_string(),
@@ -1462,25 +1451,47 @@ pub fn parse_command(input: &[u8], mut index: usize, state: &mut BasecalcState) 
         _ => CommandResult::Error("Unknown command!".to_string(), index),
     }
 }
-pub fn generate_random(precision: u32, rand_state: &mut rug::rand::RandState) -> Complex {
-    let real = Float::with_val(precision, Float::random_cont(rand_state));
-    Complex::with_val(precision, (real, 0))
+/// The engine's random draws: xoshiro256** (Blackman and Vigna, public domain), begun from the same four words in every fresh engine, as rug's generator was until 2026-12-15. A front that runs a history again in order (the ferros kist's vault holds the lines, not their results) gets every draw back as it was; a preview on a copy of the state draws nothing of the real one's.
+#[derive(Clone)]
+pub struct Draws([u64; 4]);
+impl Draws {
+    pub fn new() -> Self {
+        // The first four outputs of SplitMix64 from 0, the generator's authors' way to fill its state.
+        Draws([0xE220A8397B1DCDAF, 0x6E789E6AA1B965F4, 0x06C45D188009454F, 0xF88BB8A8724C81EC])
+    }
+    fn word(&mut self) -> u64 {
+        let s = &mut self.0;
+        // Wrapping and rotating are the generator's own arithmetic (it is defined modulo 2^64).
+        let out = s[1].wrapping_mul(5).rotate_left(7).wrapping_mul(9);
+        let t = s[1] << 17;
+        s[2] ^= s[0];
+        s[3] ^= s[1];
+        s[1] ^= s[2];
+        s[0] ^= s[3];
+        s[2] ^= t;
+        s[3] = s[3].rotate_left(45);
+        out
+    }
+    /// A real number from 0 up to 1, every bit of the fraction drawn.
+    fn unit(&mut self) -> Float {
+        let mut x = Float::ZERO;
+        for _ in 0..FRACTION_BITS / 64 {
+            x = (x + Float::from(self.word())) >> 64;
+        }
+        x
+    }
 }
-pub fn gaussian_complex_random(precision: u32, rand_state: &mut rug::rand::RandState) -> Complex {
-    // Box-Muller transform to generate Gaussian random numbers
-    let u1 = Float::with_val(precision, Float::random_cont(rand_state));
-    let u2 = Float::with_val(precision, Float::random_cont(rand_state));
-
-    let two = Float::with_val(precision, 2);
-    let pi = Float::with_val(precision, rug::float::Constant::Pi);
-
-    let r = (Float::with_val(precision, -two.clone() * u1.ln())).sqrt();
-    let theta = two * pi * u2;
-
-    let real = &r * theta.clone().cos();
-    let imag = &r * theta.sin();
-
-    Complex::with_val(precision, (real, imag))
+/// A random real number from 0 up to 1.
+pub fn generate_random(draws: &mut Draws) -> Complex {
+    real(draws.unit())
+}
+/// A random complex number, each part normally distributed (Box and Muller's transform of two draws).
+pub fn gaussian_complex_random(draws: &mut Draws) -> Complex {
+    // 1 less the draw: over 0 up to and with 1, so the logarithm has a number to take.
+    let (u1, u2) = (Float::ONE - draws.unit(), draws.unit());
+    let r = (-(u1.ln() * Float::TWO)).sqrt();
+    let theta = Float::TAU * u2;
+    Complex::from((r * theta.cos(), r * theta.sin()))
 }
 /// Converts a token to a complex number
 ///
@@ -1497,60 +1508,34 @@ pub fn token2num(token: &Token, state: &mut BasecalcState) -> Complex {
             if let Some(index) = token.var_index {
                 state.variables[index].value.clone()
             } else {
-                Complex::with_val(state.precision, 0)
+                Complex::ZERO
             }
         }
         // Built-in constants
-        'E' => Complex::with_val(state.precision, Float::with_val(state.precision, 1).exp()),
-        'G' => Complex::with_val(state.precision, rug::float::Constant::Euler),
-        'C' => Complex::with_val(state.precision, rug::float::Constant::Catalan),
-        'p' => Complex::with_val(state.precision, rug::float::Constant::Pi),
-        'P' => {
-            let prec = state.precision;
-            let one = Float::with_val(prec, 1);
-            let five = Float::with_val(prec, 5);
-            let sqrt5 = five.sqrt();
-            Complex::with_val(prec, (one + sqrt5) / 2)
-        }
-        'r' => generate_random(state.precision, &mut state.rand_state),
-        'g' => gaussian_complex_random(state.precision, &mut state.rand_state),
+        'E' => real(Float::E),
+        'G' => real(Float::EULER_GAMMA),
+        'C' => real(Float::CATALAN),
+        'p' => real(Float::PI),
+        'P' => real(Float::PHI),
+        'r' => generate_random(&mut state.rand_state),
+        'g' => gaussian_complex_random(&mut state.rand_state),
         '&' => state.prev_result.clone(),
 
         // Regular numbers
         _ => {
-            let mut real_int = Float::with_val(state.precision, 0);
-            for &digit in &token.real_integer {
-                real_int *= state.base;
-                real_int += digit;
-            }
-            let mut real_frac = Float::with_val(state.precision, 0);
-            for &digit in token.real_fraction.iter().rev() {
-                real_frac += digit as f64;
-                real_frac /= state.base as f64;
-            }
-
-            let mut imag_int = Float::with_val(state.precision, 0);
-            for &digit in &token.imaginary_integer {
-                imag_int *= state.base;
-                imag_int += digit;
-            }
-            let mut imag_frac = Float::with_val(state.precision, 0);
-            for &digit in token.imaginary_fraction.iter().rev() {
-                imag_frac += digit as f64;
-                imag_frac /= state.base as f64;
-            }
-
-            let mut real = Float::with_val(state.precision, &real_int + &real_frac);
-            let mut imaginary = Float::with_val(state.precision, &imag_int + &imag_frac);
-
-            if token.sign.0 {
-                real = -real;
-            }
-            if token.sign.1 {
-                imaginary = -imaginary;
-            }
-
-            Complex::with_val(state.precision, (real, imaginary))
+            // Each part's digits as one whole number over the base to the count of its fraction's digits: exact until the last division, where the old way took a division a digit.
+            let base = whole(state.base as i64);
+            let part = |int: &[u8], frac: &[u8], negative: bool| -> Float {
+                let mut n = Float::ZERO;
+                for &digit in int.iter().chain(frac) {
+                    n = n * base + whole(digit as i64);
+                }
+                if !frac.is_empty() {
+                    n = n / base.pow(frac.len() as i64);
+                }
+                if negative { -n } else { n }
+            };
+            Complex::from((part(&token.real_integer, &token.real_fraction, token.sign.0), part(&token.imaginary_integer, &token.imaginary_fraction, token.sign.1)))
         }
     }
 }
@@ -1564,26 +1549,31 @@ pub fn token2num(token: &Token, state: &mut BasecalcState) -> Complex {
 ///
 /// # Returns
 /// * `Vec<Span>` - A vector of role-tagged spans representing the number
+/// A result that is no number, as Spirix writes it, None for 0 and every normal value: infinity `⦉∞⦊`, a value past the largest `⦉+↑⦊` or under the smallest `⦉+↓⦊` (a complex one with the direction it still holds, to the digits shown), an undefined one `℘` with its cause (`℘⬇/⬇` is 0/0). A real value is written as a real one, without the complex brackets.
+pub fn state_mark(num: &Complex, state: &BasecalcState) -> Option<String> {
+    if num.is_normal() || num.is_zero() {
+        return None;
+    }
+    // Spirix's own format: the width is the digits, the precision the base.
+    let (digits, base) = (state.digits_held(), state.base as usize);
+    Some(if num.is_undefined() || num.is_infinite() || num.i().is_zero() { format!("{:digits$.base$}", num.r()) } else { format!("{:digits$.base$}", num) })
+}
 pub fn num2string(num: &Complex, state: &BasecalcState) -> Vec<Span> {
     let mut result = Vec::new();
 
-    if num.real().is_nan()
-        || num.imag().is_nan()
-        || num.real().is_infinite()
-        || num.imag().is_infinite()
-    {
-        result.push(span(Role::Nan, "NaN"));
+    if let Some(mark) = state_mark(num, state) {
+        result.push(span(Role::State, mark));
         return result;
     }
 
-    if num.imag().is_zero() {
+    if num.i().is_zero() {
         result.push(span(Role::Plain, " "));
-        result.extend(format_part(num.real(), state, true, true));
+        result.extend(format_part(&num.r(), state, true, true));
     } else {
         result.push(span(Role::Brackets, "["));
-        result.extend(format_part(num.real(), state, true, false));
+        result.extend(format_part(&num.r(), state, true, false));
         result.push(span(Role::Comma, " ,"));
-        result.extend(format_part(num.imag(), state, false, false));
+        result.extend(format_part(&num.i(), state, false, false));
         result.push(span(Role::Brackets, " ]"));
     }
 
@@ -1602,23 +1592,19 @@ pub fn num2string(num: &Complex, state: &BasecalcState) -> Vec<Span> {
 pub fn num2dms(num: &Complex, state: &BasecalcState) -> Vec<Span> {
     let mut result = Vec::new();
 
-    if num.real().is_nan()
-        || num.imag().is_nan()
-        || num.real().is_infinite()
-        || num.imag().is_infinite()
-    {
-        result.push(span(Role::Nan, "NaN"));
+    if let Some(mark) = state_mark(num, state) {
+        result.push(span(Role::State, mark));
         return result;
     }
 
-    if num.imag().is_zero() {
+    if num.i().is_zero() {
         result.push(span(Role::Plain, " "));
-        result.extend(format_dms(num.real(), state, true, true));
+        result.extend(format_dms(&num.r(), state, true, true));
     } else {
         result.push(span(Role::Brackets, "["));
-        result.extend(format_dms(num.real(), state, true, false));
+        result.extend(format_dms(&num.r(), state, true, false));
         result.push(span(Role::Comma, " ,"));
-        result.extend(format_dms(num.imag(), state, false, false));
+        result.extend(format_dms(&num.i(), state, false, false));
         result.push(span(Role::Brackets, " ]"));
     }
 
@@ -1637,7 +1623,7 @@ pub fn num2dms(num: &Complex, state: &BasecalcState) -> Vec<Span> {
 /// # Returns
 /// * `Vec<Span>` - A vector of role-tagged spans representing the formatted number
 pub fn format_part(
-    num: &rug::Float,
+    num: &Float,
     state: &BasecalcState,
     is_real: bool,
     is_lone: bool,
@@ -1650,41 +1636,39 @@ pub fn format_part(
         result.push(span(Role::Decimal, "."));
         return result;
     }
-    if num.is_nan() || num.is_infinite() {
-        result.push(span(Role::Nan, "NaN"));
-        return result;
-    }
+    // One part of a complex number in a state while the whole is normal cannot be (the two share an exponent); a state is written whole by `state_mark`.
 
-    let is_positive = num.is_sign_positive();
+    let is_positive = !num.is_negative();
     if is_positive {
         result.push(span(Role::Plain, " "));
     } else {
         result.push(span(Role::Sign, "-"));
     }
 
-    let mut num_abs = num.clone().abs();
-    let mut decimal_place = (num_abs.clone().log2()
-        / (Float::with_val(num.prec(), state.base)).log2())
-    .floor()
-    .to_f64() as isize;
-    num_abs = num_abs / (Float::with_val(num.prec(), state.base)).pow(decimal_place);
-    num_abs += (Float::with_val(num.prec(), state.base)).pow(-(state.digits as isize - 1)) / 2;
-    if num_abs > state.base {
-        num_abs = num.clone().abs();
+    let digits = state.digits_held();
+    let base = whole(state.base as i64);
+    let magnitude = num.magnitude();
+    // Half a unit of the last digit written, so the digits floor to the nearest.
+    let half = base.pow(-(digits as i64 - 1)) / Float::TWO;
+    let mut decimal_place = (magnitude.lb() / base.lb()).floor().to_isize();
+    let mut num_abs = magnitude / base.pow(decimal_place as i64) + half;
+    // The logarithms' quotient floors, so at a power of the base the place may be one off either way: put right here.
+    if num_abs >= base {
         decimal_place += 1;
-        num_abs = num_abs / (Float::with_val(num.prec(), state.base)).pow(decimal_place);
-        num_abs += (Float::with_val(num.prec(), state.base)).pow(-(state.digits as isize - 1)) / 2;
+        num_abs = magnitude / base.pow(decimal_place as i64) + half;
+    } else if num_abs < Float::ONE {
+        decimal_place -= 1;
+        num_abs = magnitude / base.pow(decimal_place as i64) + half;
     }
 
     let mut integer_part = String::new();
     let mut decimal = false;
     let mut place = 0;
     let mut offset = place as isize - decimal_place;
-    while offset <= 0 && place < state.digits {
+    while offset <= 0 && place < digits {
         place += 1;
-        let digit: u8 = num_abs.clone().floor().cast();
-        num_abs = num_abs - digit;
-        num_abs *= state.base;
+        let digit: u8 = num_abs.floor().to_u8();
+        num_abs = (num_abs - whole(digit as i64)) * base;
         let digit_char = if digit < 10 {
             (digit + b'0') as char
         } else {
@@ -1692,7 +1676,7 @@ pub fn format_part(
         };
         integer_part.push(digit_char);
         offset = place as isize - decimal_place;
-        if offset.rem_euc(3) == 1 && offset != 1 {
+        if offset.rem_euclid(3) == 1 && offset != 1 {
             //&& place != num_digits - 1
             integer_part.push(' ')
         }
@@ -1701,11 +1685,10 @@ pub fn format_part(
         decimal = true;
     }
     let mut fractional_part = String::new();
-    while offset > 0 && place < state.digits {
+    while offset > 0 && place < digits {
         place += 1;
-        let digit: u8 = num_abs.clone().floor().cast();
-        num_abs = num_abs - digit;
-        num_abs *= state.base;
+        let digit: u8 = num_abs.floor().to_u8();
+        num_abs = (num_abs - whole(digit as i64)) * base;
         let digit_char = if digit < 10 {
             (digit + b'0') as char
         } else {
@@ -1713,7 +1696,7 @@ pub fn format_part(
         };
         fractional_part.push(digit_char);
         offset = place as isize - decimal_place;
-        if offset.rem_euc(3) == 1 {
+        if offset.rem_euclid(3) == 1 {
             //} && place != num_digits - 1 {
             fractional_part.push(' ')
         }
@@ -1725,9 +1708,8 @@ pub fn format_part(
     } else {
         (Role::ImaginaryInteger, Role::ImaginaryFraction)
     };
-    let prec = num_abs.prec();
-    let tilde = (num_abs * Float::with_val(prec, 2) - Float::with_val(prec, state.base)).abs()
-        > 2f64.pow(-16);
+    // What is left after the digits written, less the half added: nothing (to 16 bits) when the digits are the whole value.
+    let tilde = (num_abs * Float::TWO - base).magnitude() > Float::ONE >> 16;
     if decimal {
         if integer_part.is_empty() {
             result.push(span(int_role, "0"));
@@ -1825,7 +1807,7 @@ pub fn format_part(
 /// # Returns
 /// * `Vec<Span>` - A vector of role-tagged spans representing the formatted DMS part
 pub fn format_dms(
-    num: &rug::Float,
+    num: &Float,
     state: &BasecalcState,
     is_real: bool,
     is_lone: bool,
@@ -1838,40 +1820,39 @@ pub fn format_dms(
         result.push(span(Role::Decimal, "."));
         return result;
     }
-    if num.is_nan() || num.is_infinite() {
-        result.push(span(Role::Nan, "NaN"));
-        return result;
-    }
+    // One part of a complex number in a state while the whole is normal cannot be (the two share an exponent); a state is written whole by `state_mark`.
 
-    let is_positive = num.is_sign_positive();
+    let is_positive = !num.is_negative();
     if is_positive {
         result.push(span(Role::Plain, " "));
     } else {
         result.push(span(Role::Sign, "-"));
     }
 
-    let mut num_abs = num.clone().abs();
-    let mut decimal_place = (num_abs.clone().log2() / (Float::with_val(num.prec(), 12)).log2())
-        .floor()
-        .to_f64() as isize;
-    num_abs = num_abs / (Float::with_val(num.prec(), 12)).pow(decimal_place);
-    num_abs += (Float::with_val(num.prec(), 12)).pow(-(state.digits as isize - 1)) / 2;
-    if num_abs > 12 {
-        num_abs = num.clone().abs();
+    let digits = state.digits_held();
+    let base = whole(12);
+    let magnitude = num.magnitude();
+    // Half a unit of the last digit written, so the digits floor to the nearest.
+    let half = base.pow(-(digits as i64 - 1)) / Float::TWO;
+    let mut decimal_place = (magnitude.lb() / base.lb()).floor().to_isize();
+    let mut num_abs = magnitude / base.pow(decimal_place as i64) + half;
+    // The logarithms' quotient floors, so at a power of the base the place may be one off either way: put right here.
+    if num_abs >= base {
         decimal_place += 1;
-        num_abs = num_abs / (Float::with_val(num.prec(), 12)).pow(decimal_place);
-        num_abs += (Float::with_val(num.prec(), 12)).pow(-(state.digits as isize - 1)) / 2;
+        num_abs = magnitude / base.pow(decimal_place as i64) + half;
+    } else if num_abs < Float::ONE {
+        decimal_place -= 1;
+        num_abs = magnitude / base.pow(decimal_place as i64) + half;
     }
 
     let mut integer_part = String::new();
     let mut decimal = false;
     let mut place = 0;
     let mut offset = place as isize - decimal_place;
-    while offset <= 0 && place < state.digits {
+    while offset <= 0 && place < digits {
         place += 1;
-        let digit: u8 = num_abs.clone().floor().cast();
-        num_abs = num_abs - digit;
-        num_abs *= 12;
+        let digit: u8 = num_abs.floor().to_u8();
+        num_abs = (num_abs - whole(digit as i64)) * base;
         let name = match digit {
             0 => "Zil",
             1 => "Zila",
@@ -1885,11 +1866,11 @@ pub fn format_dms(
             9 => "Stel",
             10 => "Stela",
             11 => "Stelor",
-            _ => "NaN",
+            _ => "?",
         };
         integer_part.extend(name.chars());
         offset = place as isize - decimal_place;
-        if offset.rem_euc(3) == 1 && offset != 1 {
+        if offset.rem_euclid(3) == 1 && offset != 1 {
             //&& place != num_digits - 1
             integer_part.push(' ')
         }
@@ -1898,11 +1879,10 @@ pub fn format_dms(
         decimal = true;
     }
     let mut fractional_part = String::new();
-    while offset > 0 && place < state.digits {
+    while offset > 0 && place < digits {
         place += 1;
-        let digit: u8 = num_abs.clone().floor().cast();
-        num_abs = num_abs - digit;
-        num_abs *= 12;
+        let digit: u8 = num_abs.floor().to_u8();
+        num_abs = (num_abs - whole(digit as i64)) * base;
         let name = match digit {
             0 => "Zil",
             1 => "Zila",
@@ -1916,11 +1896,11 @@ pub fn format_dms(
             9 => "Stel",
             10 => "Stela",
             11 => "Stelor",
-            _ => "NaN",
+            _ => "?",
         };
         fractional_part.extend(name.chars());
         offset = place as isize - decimal_place;
-        if offset.rem_euc(3) == 1 {
+        if offset.rem_euclid(3) == 1 {
             //} && place != num_digits - 1 {
             fractional_part.push(' ')
         }
@@ -1932,9 +1912,7 @@ pub fn format_dms(
     } else {
         (Role::ImaginaryInteger, Role::ImaginaryFraction)
     };
-    let prec = num_abs.prec();
-    let tilde =
-        (num_abs * Float::with_val(prec, 2) - Float::with_val(prec, 12)).abs() > 2f64.pow(-16);
+    let tilde = (num_abs * Float::TWO - base).magnitude() > Float::ONE >> 16;
     if decimal {
         if integer_part.is_empty() {
             result.push(span(int_role, "Zil"));
@@ -2181,11 +2159,23 @@ pub fn run_tests() -> Vec<TestOutcome> {
         (" #sin()", "Expected number!"),
         ("#sin", "Incomplete expression!"),
         ("#sin(#cos())", "Expected number!"),
-        ("1/0", "NaN"),
-        ("[0,-1]/0", "NaN"),
+        ("1/0", "⦉∞⦊"),
+        ("0/0", "℘⬇/⬇"),
+        ("#erf(1)", "  0.A14 22B 102 0B0 780 A4B 36A 465~"),
+        ("#erf(-1)", " -0.A14 22B 102 0B0 780 A4B 36A 465~"),
+        ("#erf([1,-1])", "[ 1.396 386 803 693 943 864 605 B3~ ,-0.235 12B 018 663 450 203 15B 206~ ]"),
+        ("#erf(100)", "  1."),
+        ("#erf([10,10])", "The error function of a complex number this large is not built!"),
+        ("#sqrt(0/0)", "℘⬇/⬇"),
+        ("2^(2^52)*2^(2^52)*2^(2^52)", "⦉+↑⦊"),
+        ("-(2^(2^52)*2^(2^52)*2^(2^52))", "⦉-↑⦊"),
+        ("1/(2^(2^52)*2^(2^52)*2^(2^52))", "⦉+↓⦊"),
+        ("2^(2^52)*2^(2^52)*2^(2^52)-2^(2^52)*2^(2^52)*2^(2^52)", "℘⬆-⬆"),
+        ("[1,1]*2^(2^52)*2^(2^52)*2^(2^52)", "⦇↑+0.859A696503BA29799625642,↑+0.859A696503BA29799625642⦈"),
+        ("[0,-1]/0", "⦉∞⦊"),
         ("1.2.3", "Multiple decimals in number!"),
         ("(  1+2)*(3+4", "Mismatched parentheses!"),
-        ("#log(0)", "NaN"),
+        ("#log(0)", "⦉∞⦊"),
         ("@pi@e", "Invalid operator!"),
         ("#sin()#cos ( )", "Expected number!"),
         ("1++2", "Invalid number!"),
@@ -2194,7 +2184,7 @@ pub fn run_tests() -> Vec<TestOutcome> {
         ("1 2 3 +", "Incomplete expression!"),
         ("1 *  + 2", "Invalid number!"),
         ("#funky(1)", "Invalid number!"),
-        ("1 / (2-2)", "NaN"),
+        ("1 / (2-2)", "⦉∞⦊"),
         ("(((1+2)*(3+4))+5", "Mismatched parentheses!"),
         ("*1", "Invalid number!"),
         ("1*", "Incomplete expression!"),
@@ -2271,7 +2261,7 @@ pub fn evaluate(input: &str, state: &mut BasecalcState) -> Result<(Complex, Vec<
     let tokens = tokenize(input, state).map_err(|halt| halt.message())?;
     let result = evaluate_tokens(&tokens, state)?;
     let spans = result_spans(&result, state);
-    state.prev_result = result.value.clone();
+    state.prev_result = result.value;
     Ok((result.value, spans))
 }
 /// A result as the terminal writes it: `@name = ` before an assignment's value.
@@ -2283,15 +2273,9 @@ pub fn result_spans(result: &EvalResult, state: &BasecalcState) -> Vec<Span> {
     spans.extend(num2string(&result.value, state));
     spans
 }
-/// The spans' text as the self test compares it: ASCII only, trailing space trimmed.
+/// The spans' text as the self test compares it: trailing space trimmed.
 pub fn coloured_vec_to_string(coloured_vec: &[Span]) -> String {
-    let mut result = String::new();
-    for c in spans_text(coloured_vec).chars() {
-        if c.is_ascii() {
-            result.push(c);
-        }
-    }
-    result.trim_end().to_owned()
+    spans_text(coloured_vec).trim_end().to_owned()
 }
 #[cfg(test)]
 mod tests {
@@ -2308,13 +2292,13 @@ mod tests {
     fn evaluate_keeps_the_previous_result() {
         let mut state = super::BasecalcState::new();
         let (value, spans) = super::evaluate("6*7", &mut state).unwrap();
-        assert_eq!(value.real().to_f64(), 42.);
+        assert_eq!(value.r().to_f64(), 42.);
         assert_eq!(super::coloured_vec_to_string(&spans), "  42.");
         state.base = 16;
         state.set_precision();
         let (_, spans) = super::evaluate("&+1", &mut state).unwrap();
         assert_eq!(super::coloured_vec_to_string(&spans), "  2B.");
         assert_eq!(super::evaluate("1+", &mut state).unwrap_err(), "Incomplete expression!");
-        assert_eq!(state.prev_result.real().to_f64(), 43.);
+        assert_eq!(state.prev_result.r().to_f64(), 43.);
     }
 }

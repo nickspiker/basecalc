@@ -191,7 +191,7 @@ fn paint(spans: &[Span], colours: &RGBValues) -> Vec<ColoredString> {
                 Role::Brackets => colours.brackets,
                 Role::Comma => colours.comma,
                 Role::Colon => colours.colon,
-                Role::Nan => colours.nan,
+                Role::State => colours.state,
                 Role::Message => colours.message,
             };
             s.text.as_str().truecolor(c.0, c.1, c.2)
@@ -543,9 +543,9 @@ Remember, DON'T PANIC! With basecalc, you're always just a few keystrokes away f
             local_state.colours.lone_integer.2,
         ));
         help_text.push(alt.truecolor(
-            local_state.colours.nan.0,
-            local_state.colours.nan.1,
-            local_state.colours.nan.2,
+            local_state.colours.state.0,
+            local_state.colours.state.1,
+            local_state.colours.state.2,
         ));
         help_text.push(format!(" - {}\n", desc).truecolor(
             local_state.colours.lone_fraction.0,
