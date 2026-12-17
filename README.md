@@ -16,7 +16,7 @@ Welcome to basecalc, the ultimate command-line calculator for intergalactic math
 - **Arbitrary Base Calculations**: From Binary to Hexatrigesimal (base 2 to Z+1), because who knows what number system the others use?
 - **Complex Number Wizardry**: Juggle real and imaginary numbers like a cosmic jester.
 - **Precision to Rival a Neutrino Detector**: Adjustable digit precision, as far as the 512-bit fraction holds: 144 digits in base ten, 170 in base 7.
-- **No NaN**: The numbers are [Spirix](https://github.com/nickspiker/spirix)'s, two's complement floating point. A result that is no number says what it is: `⦉∞⦊` for 1/0, `⦉+↑⦊` past the largest value, `⦉+↓⦊` under the smallest, `℘` with its cause for an undefined one (`℘⬇/⬇` is 0/0).
+- **No NaN**: The numbers are [Spirix](https://github.com/nickspiker/spirix)'s, two's complement floating point. A result that is no number says what it is: `∞` for 1/0, `+↑` past the largest value, `+↓` under the smallest (a complex one as Spirix writes a Circle, `⦇↑+0.86,↑+0.86⦈`), `℘` with its cause for an undefined one (`℘⬇/⬇` is 0/0).
 - **Trigonometric Functions**: Calculate the waves needed for your intergalactic surfing adventures.
 - **Constants at Your Fingertips**: π, e, and other mathematical celebrities are always at the ready.
 - **Previous Result Recall**: Use '&' to reference your last calculation, perfect for building fractals in the terminal.

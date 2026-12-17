@@ -51,7 +51,7 @@ pub enum Role {
     Brackets,
     Comma,
     Colon,
-    /// A result that is no number, as Spirix writes it: infinity, a value past the largest or under the smallest, or an undefined one with its cause.
+    /// A result that is no number (`state_mark`): infinity, a value past the largest or under the smallest, or an undefined one with its cause.
     State,
     Message,
 }
@@ -1549,14 +1549,14 @@ pub fn token2num(token: &Token, state: &mut BasecalcState) -> Complex {
 ///
 /// # Returns
 /// * `Vec<Span>` - A vector of role-tagged spans representing the number
-/// A result that is no number, as Spirix writes it, None for 0 and every normal value: infinity `⦉∞⦊`, a value past the largest `⦉+↑⦊` or under the smallest `⦉+↓⦊` (a complex one with the direction it still holds, to the digits shown), an undefined one `℘` with its cause (`℘⬇/⬇` is 0/0). A real value is written as a real one, without the complex brackets.
+/// A result that is no number, None for 0 and every normal value (owner, 2026-12-15: "for scalars we ditch the brackets but if it turns into a circle then we show the same formatting that Spirix uses"). A real one is Spirix's mark without its brackets: infinity `∞`, a value past the largest `+↑` or `-↑`, under the smallest `+↓` or `-↓`. A complex one is as Spirix writes a Circle, with the direction it still holds to the digits shown: `⦇↑+0.86,↑+0.86⦈`. An undefined one is `℘` with its cause either way (`℘⬇/⬇` is 0/0).
 pub fn state_mark(num: &Complex, state: &BasecalcState) -> Option<String> {
     if num.is_normal() || num.is_zero() {
         return None;
     }
     // Spirix's own format: the width is the digits, the precision the base.
     let (digits, base) = (state.digits_held(), state.base as usize);
-    Some(if num.is_undefined() || num.is_infinite() || num.i().is_zero() { format!("{:digits$.base$}", num.r()) } else { format!("{:digits$.base$}", num) })
+    Some(if num.is_undefined() || num.is_infinite() || num.i().is_zero() { format!("{:digits$.base$}", num.r()).trim_matches(['\u{2989}', '\u{298A}']).to_string() } else { format!("{:digits$.base$}", num) })
 }
 pub fn num2string(num: &Complex, state: &BasecalcState) -> Vec<Span> {
     let mut result = Vec::new();
@@ -2159,7 +2159,7 @@ pub fn run_tests() -> Vec<TestOutcome> {
         (" #sin()", "Expected number!"),
         ("#sin", "Incomplete expression!"),
         ("#sin(#cos())", "Expected number!"),
-        ("1/0", "⦉∞⦊"),
+        ("1/0", "∞"),
         ("0/0", "℘⬇/⬇"),
         ("#erf(1)", "  0.A14 22B 102 0B0 780 A4B 36A 465~"),
         ("#erf(-1)", " -0.A14 22B 102 0B0 780 A4B 36A 465~"),
@@ -2167,15 +2167,15 @@ pub fn run_tests() -> Vec<TestOutcome> {
         ("#erf(100)", "  1."),
         ("#erf([10,10])", "The error function of a complex number this large is not built!"),
         ("#sqrt(0/0)", "℘⬇/⬇"),
-        ("2^(2^52)*2^(2^52)*2^(2^52)", "⦉+↑⦊"),
-        ("-(2^(2^52)*2^(2^52)*2^(2^52))", "⦉-↑⦊"),
-        ("1/(2^(2^52)*2^(2^52)*2^(2^52))", "⦉+↓⦊"),
+        ("2^(2^52)*2^(2^52)*2^(2^52)", "+↑"),
+        ("-(2^(2^52)*2^(2^52)*2^(2^52))", "-↑"),
+        ("1/(2^(2^52)*2^(2^52)*2^(2^52))", "+↓"),
         ("2^(2^52)*2^(2^52)*2^(2^52)-2^(2^52)*2^(2^52)*2^(2^52)", "℘⬆-⬆"),
         ("[1,1]*2^(2^52)*2^(2^52)*2^(2^52)", "⦇↑+0.859A696503BA29799625642,↑+0.859A696503BA29799625642⦈"),
-        ("[0,-1]/0", "⦉∞⦊"),
+        ("[0,-1]/0", "∞"),
         ("1.2.3", "Multiple decimals in number!"),
         ("(  1+2)*(3+4", "Mismatched parentheses!"),
-        ("#log(0)", "⦉∞⦊"),
+        ("#log(0)", "∞"),
         ("@pi@e", "Invalid operator!"),
         ("#sin()#cos ( )", "Expected number!"),
         ("1++2", "Invalid number!"),
@@ -2184,7 +2184,7 @@ pub fn run_tests() -> Vec<TestOutcome> {
         ("1 2 3 +", "Incomplete expression!"),
         ("1 *  + 2", "Invalid number!"),
         ("#funky(1)", "Invalid number!"),
-        ("1 / (2-2)", "⦉∞⦊"),
+        ("1 / (2-2)", "∞"),
         ("(((1+2)*(3+4))+5", "Mismatched parentheses!"),
         ("*1", "Invalid number!"),
         ("1*", "Incomplete expression!"),
